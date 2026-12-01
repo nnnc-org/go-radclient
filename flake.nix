@@ -76,6 +76,9 @@
           radius-eaptls-zabbix = mkZabbixScript pkgs radius-client "radius-eaptls-zabbix";
           radius-mschapv2-zabbix = mkZabbixScript pkgs radius-client "radius-mschapv2-zabbix";
 
+          # For enrolling the EAP-TLS probe's client certificate.
+          scepclient = import ./nix/scepclient.nix { inherit pkgs; };
+
           radius-client = pkgs.buildGoModule {
             pname = "radius-client";
             inherit version;
@@ -125,6 +128,13 @@
             meta.description = "Run the RADIUS client";
           };
         }
+        // {
+          scepclient = {
+            type = "app";
+            program = nixpkgs.lib.getExe self.packages.${system}.scepclient;
+            meta.description = "Enroll a certificate over SCEP";
+          };
+        }
         // nixpkgs.lib.genAttrs zabbixScripts (name: {
           type = "app";
           program = nixpkgs.lib.getExe self.packages.${system}.${name};
@@ -159,6 +169,8 @@
               # zabbix_sender, for contrib/zabbix/radius-eaptls-zabbix.sh.
               # 7.0 to match the version the template is exported for.
               pkgs.zabbix70.agent
+              # For enrolling the EAP-TLS probe certificate over SCEP.
+              self.packages.${system}.scepclient
             ];
 
             shellHook = ''

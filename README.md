@@ -60,6 +60,15 @@ make checks   # fmt, vet, tidy, lint, test
 `nix build` produces `./result/bin/radius-client`, and `nix flake check` runs
 the test suite.
 
+The flake also packages some tools for running the client as a monitoring
+probe:
+
+- `scepclient` (micromdm/scep 2.3.0), for enrolling the EAP-TLS probe's client
+  certificate over SCEP: `nix run github:nnnc-org/go-radclient#scepclient -- -help`.
+  It is also in the dev shell.
+- `radius-eaptls-zabbix` and `radius-mschapv2-zabbix`, the Zabbix push
+  wrappers. See [docs/zabbix.md](docs/zabbix.md#running-the-wrappers-with-nix).
+
 ### Status
 
 If the RADIUS server you are probing supports [`Status-Server`](https://datatracker.ietf.org/doc/html/rfc5997),
