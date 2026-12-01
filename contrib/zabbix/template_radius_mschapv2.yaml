@@ -1,0 +1,1255 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: 302de54ee5f44bc3a64d520db2492159
+      template: 'RADIUS MSCHAPv2 by radius-client'
+      name: 'RADIUS MSCHAPv2 by radius-client'
+      description: |
+        End-to-end MSCHAPv2 monitoring with go-radclient (radius-client --json):
+        PEAP-MSCHAPv2 by default, or EAP-TTLS/EAP-MSCHAPv2, or bare EAP-MSCHAPv2.
+
+        Data is pushed by contrib/zabbix/radius-mschapv2-zabbix.sh through zabbix_sender:
+        the whole JSON document goes to the trapper item radius.mschapv2.json, and every
+        other item is a dependent item extracting one field with JSONPath. Link one host
+        per probed RADIUS server and run the wrapper from cron or a systemd timer every
+        5 minutes. Keys use the radius.mschapv2 prefix, so this template can be linked
+        to the same host as "RADIUS EAP-TLS by radius-client".
+
+        Probe with a dedicated monitoring account, not a real user: a failing probe
+        can lock out the account it uses, and its password sits on the probe host.
+
+        The server certificate items describe the PEAP/TTLS tunnel certificate, the
+        one a supplicant must validate before sending credentials. With bare
+        eap-ms-chapv2 there is no tunnel, and those items simply never update.
+
+        Null handling: a fact the probe did not observe is JSON null (for example the
+        server certificate after a timeout). Items holding such facts discard the
+        value, so the last real observation is kept and a timeout is never recorded
+        as an invalid certificate. Gate triggers on the *status* items, which are
+        always strings.
+
+        Field reference: docs/json-output.md. Requires schema_version 1.
+      vendor:
+        name: go-radclient
+        version: 7.0-1
+      groups:
+        - name: Templates/Applications
+      tags:
+        - tag: class
+          value: network
+        - tag: target
+          value: radius
+      macros:
+        - macro: '{$RADIUS.MSCHAPV2.NODATA}'
+          value: 1h
+          description: 'Raise a warning when the wrapper has pushed nothing for this long. Accepts Zabbix time units (30m, 1h, 2h). Override per host to adjust.'
+        - macro: '{$RADIUS.MSCHAPV2.AUTH.DURATION.MAX}'
+          value: '5'
+          description: 'Seconds. A full MSCHAPv2 authentication (tunnel setup plus inner exchange) slower than this raises a warning.'
+        - macro: '{$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.WARN}'
+          value: '30'
+          description: 'Days before the tunnel server certificate expires to raise a warning.'
+        - macro: '{$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.CRIT}'
+          value: '7'
+          description: 'Days before the tunnel server certificate expires to raise a high-severity problem.'
+        - macro: '{$RADIUS.MSCHAPV2.CHAIN.EXPIRY.WARN}'
+          value: '60'
+          description: 'Days before an intermediate/CA certificate presented by the server expires to raise a warning.'
+        - macro: '{$RADIUS.MSCHAPV2.SCHEMA.VERSION}'
+          value: '1'
+          description: 'radius-client JSON schema_version this template was written for.'
+      valuemaps:
+        - uuid: 97039b84cf3d47bfb3b9a33b2c946994
+          name: 'radius-client boolean'
+          mappings:
+            - value: '0'
+              newvalue: 'No'
+            - value: '1'
+              newvalue: 'Yes'
+        - uuid: 69bb7d2d4d5043cfa414745f913401cd
+          name: 'radius-client exit code'
+          mappings:
+            - value: '0'
+              newvalue: 'Probe ran'
+            - value: '2'
+              newvalue: 'Probe could not run'
+            - value: '124'
+              newvalue: 'Killed by wrapper timeout'
+      items:
+        # ------------------------------------------------------------------
+        # Trapper items, pushed by radius-mschapv2-zabbix.sh
+        # ------------------------------------------------------------------
+        - uuid: d32e7453df90477ea6ea66a93e40c230
+          name: 'MSCHAPv2: Probe document'
+          type: TRAP
+          key: radius.mschapv2.json
+          history: 7d
+          value_type: TEXT
+          trends: '0'
+          description: 'The complete radius-client --json document. Master item for everything below.'
+          tags:
+            - tag: component
+              value: raw
+          triggers:
+            - uuid: 827f6532c49f4bafa4cd4b0284a117f9
+              expression: 'nodata(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.json,{$RADIUS.MSCHAPV2.NODATA})=1'
+              name: 'MSCHAPv2: No probe data for {$RADIUS.MSCHAPV2.NODATA}'
+              priority: WARNING
+              description: 'The wrapper has not delivered a document. Check its cron job or timer, the wrapper.error item, and that zabbix_sender can reach the server. The time window is the NODATA macro; override it on the host to change it.'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: d5247162f93e40e596f404484e91076c
+          name: 'MSCHAPv2: Probe exit code'
+          type: TRAP
+          key: radius.mschapv2.probe.exit_code
+          value_type: UNSIGNED
+          description: '0 when the probe ran, whatever the server said. 2 when it could not run (bad flag, unreadable certificate or CA). 124 when the wrapper killed it for exceeding --timeout.'
+          valuemap:
+            name: 'radius-client exit code'
+          tags:
+            - tag: component
+              value: probe
+          triggers:
+            - uuid: 17059df7aa124ea7aedd287180af7985
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.probe.exit_code)<>0'
+              name: 'MSCHAPv2: Probe could not run'
+              opdata: 'Exit code: {ITEM.LASTVALUE1}'
+              priority: AVERAGE
+              description: 'The probe itself is broken and needs an operator, not a network engineer. See the "Error detail" and "Wrapper error" items.'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: e3569fd36f094b2c8c2cd13b265b25c1
+          name: 'MSCHAPv2: Wrapper error'
+          type: TRAP
+          key: radius.mschapv2.wrapper.error
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'Why the wrapper could not deliver a document (timeout, no JSON on stdout). Empty when a document was sent.'
+          tags:
+            - tag: component
+              value: probe
+        # ------------------------------------------------------------------
+        # probe
+        # ------------------------------------------------------------------
+        - uuid: 6e992e49d1ed4578b1de7b3369884012
+          name: 'MSCHAPv2: Schema version'
+          type: DEPENDENT
+          key: radius.mschapv2.schema_version
+          delay: '0'
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.schema_version
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+          triggers:
+            - uuid: a9a775bc0b614160bec24537c3ff6961
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.schema_version)<>{$RADIUS.MSCHAPV2.SCHEMA.VERSION}'
+              name: 'MSCHAPv2: radius-client JSON schema changed'
+              opdata: 'Schema: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'radius-client emits a schema_version this template was not written for. Field paths may no longer resolve; update the template.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 3d7c4f8344864f95ab3ba4c28a882fe3
+          name: 'MSCHAPv2: Probe ran'
+          type: DEPENDENT
+          key: radius.mschapv2.probe.ran
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.ran
+            - type: BOOL_TO_DECIMAL
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: 086a552d253946fe90444c373b0cbc64
+          name: 'MSCHAPv2: Probe version'
+          type: DEPENDENT
+          key: radius.mschapv2.probe.version
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.version
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: 66bfde1cba7f406c8dd305cfc002bae2
+          name: 'MSCHAPv2: Probe protocol'
+          type: DEPENDENT
+          key: radius.mschapv2.probe.protocol
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.protocol
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+          triggers:
+            - uuid: 63cb2f9412ec4443ae8431897ed72f78
+              expression: 'find(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.probe.protocol,,"regexp","ms-chapv2$")=0'
+              name: 'MSCHAPv2: Probe is not running an MSCHAPv2 protocol'
+              opdata: 'Protocol: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'This template expects peap-ms-chapv2, eap-ttls-eap-ms-chapv2 or eap-ms-chapv2; the document came from a different protocol, so its items describe the wrong exchange.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 3c6ddedcca26440087f3cebd3e8928ff
+          name: 'MSCHAPv2: Probe target'
+          type: DEPENDENT
+          key: radius.mschapv2.probe.target
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.target
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: 5fd5afb253a844908d135fc0b3c3ecb7
+          name: 'MSCHAPv2: Probe transport'
+          type: DEPENDENT
+          key: radius.mschapv2.probe.transport
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'udp or radsec.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.transport
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: e53cd3e83a704ac2a9e742e3412b0190
+          name: 'MSCHAPv2: Probe runtime'
+          type: DEPENDENT
+          key: radius.mschapv2.probe.duration
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'Whole-process runtime including certificate loading.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.duration_ms
+            - type: MULTIPLIER
+              parameters:
+                - '0.001'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: probe
+        # ------------------------------------------------------------------
+        # auth
+        # ------------------------------------------------------------------
+        - uuid: 61e5e93ed9af47bbb6e7de738ab6f766
+          name: 'MSCHAPv2: Authentication succeeded'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.success
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'The complete authentication succeeded. Can be No even with an Access-Accept, if a post-acceptance check failed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.success
+            - type: BOOL_TO_DECIMAL
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: f707f74110a04287bab2715d1866b766
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.success)=0'
+              name: 'MSCHAPv2: Authentication is failing'
+              priority: AVERAGE
+              description: 'Catch-all for a failed MSCHAPv2 authentication, e.g. a protocol_error in the inner exchange (failure stage inner_auth). Suppressed while a more specific trigger explains the failure; see the "Result", "Failure stage" and "Error detail" items.'
+              dependencies:
+                - name: 'MSCHAPv2: Probe could not run'
+                  expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.probe.exit_code)<>0'
+                - name: 'MSCHAPv2: RADIUS server is not answering'
+                  expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="timeout" or last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="connection_error"'
+                - name: 'MSCHAPv2: Credentials rejected (Access-Reject)'
+                  expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="reject"'
+                - name: 'MSCHAPv2: TLS handshake failed'
+                  expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="tls_error"'
+                - name: 'MSCHAPv2: Access-Accept received but authentication failed a post-acceptance check'
+                  expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.response_code)="Access-Accept" and last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.success)=0'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 1f41cc71e9ae4488a10bb0431902dcbf
+          name: 'MSCHAPv2: Result'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.result
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'accept, reject, timeout, tls_error, protocol_error, connection_error, config_error or internal_error.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.result
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: cede709d5e7b4333a6d6c470192a963b
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="timeout" or last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="connection_error"'
+              name: 'MSCHAPv2: RADIUS server is not answering'
+              opdata: 'Result: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              description: 'timeout: nothing answered. connection_error: nothing is listening or the transport could not be set up. Certificate items keep their last observed values, since nothing was learned about them.'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: 016445543f3c4455a5a3bd3184c31096
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="reject"'
+              name: 'MSCHAPv2: Credentials rejected (Access-Reject)'
+              priority: HIGH
+              description: 'The server completed the exchange and rejected the probe. For MSCHAPv2 that is usually the credentials: a wrong or expired password, a locked or disabled monitoring account, or a broken link from the RADIUS server to its directory (AD/LDAP/Entra). In a roaming federation it can also be the home server rejecting an outer identity it cannot route; check --anonymous-username carries the realm. Only reported when an Access-Reject packet actually arrived.'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: 55da7473d3974973a745ebfc8ca2eae9
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.result)="tls_error"'
+              name: 'MSCHAPv2: TLS handshake failed'
+              priority: HIGH
+              description: 'The PEAP/TTLS tunnel handshake did not complete, so no credentials were sent. That includes the probe refusing a server certificate it could not verify. See "TLS handshake error", "TLS alert received" and "Server cert verify error".'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 2045039787914ae890c4d26a342bcf8a
+          name: 'MSCHAPv2: Failure stage'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.failure_stage
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'config, connection, tls, eap_negotiation, inner_auth or radius_response. "null" on success.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.failure_stage
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+        - uuid: 8946ac74b27445fe91576866b5ea2f9f
+          name: 'MSCHAPv2: Error detail'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.error_message
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'One line, secrets removed. "null" on success.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.error_message
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+        - uuid: 8fd6bc24b6464a038330d27f0f31a4e3
+          name: 'MSCHAPv2: RADIUS response code'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.response_code
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'The RADIUS code actually received, e.g. Access-Accept. "null" if nothing arrived.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.response_code
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+        - uuid: 19bb7e55475546dea907726aa819bacc
+          name: 'MSCHAPv2: Authentication duration'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.duration
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'Sum over all attempts of dialling, the TLS handshake and every RADIUS round trip, with deliberate send jitter excluded.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.duration_excl_jitter_ms
+            - type: MULTIPLIER
+              parameters:
+                - '0.001'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: 72fd8b2ec7414bfe8d541beb5cba97d2
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.duration)>{$RADIUS.MSCHAPV2.AUTH.DURATION.MAX}'
+              name: 'MSCHAPv2: Authentication is slow (over {$RADIUS.MSCHAPV2.AUTH.DURATION.MAX}s)'
+              opdata: 'Duration: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Compare with "TLS handshake duration": if the tunnel is fast, the time is in the inner MSCHAPv2 exchange, which usually means a slow directory (AD/LDAP/Entra) lookup behind the RADIUS server. Otherwise it is the tunnel handshake or a lossy path forcing UDP retransmissions.'
+              tags:
+                - tag: scope
+                  value: performance
+        - uuid: 6809859bb7144a56a1150163d634379d
+          name: 'MSCHAPv2: Attempts needed'
+          type: DEPENDENT
+          key: radius.mschapv2.auth.attempts
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Greater than 1 means a retry (--retries) was needed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.attempts
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: ddf45124f52c4a06a35be2d82f374e9d
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.attempts)>1'
+              name: 'MSCHAPv2: Authentication needed a retry'
+              opdata: 'Attempts: {ITEM.LASTVALUE1}'
+              priority: INFO
+              description: 'An early warning of packet loss, before it becomes an outage.'
+              tags:
+                - tag: scope
+                  value: performance
+        # ------------------------------------------------------------------
+        # radius
+        # ------------------------------------------------------------------
+        - uuid: 14828f2b6c9b4a0598266f755352c4df
+          name: 'MSCHAPv2: RADIUS packets sent'
+          type: DEPENDENT
+          key: radius.mschapv2.radius.packets_sent
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Includes tunnel handshake fragments and retransmissions. A jump with an unchanged certificate chain points at retransmissions.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.radius.packets_sent
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: radius
+        - uuid: 97594670e0654a62a9b3a05d11500e2e
+          name: 'MSCHAPv2: RADIUS packets received'
+          type: DEPENDENT
+          key: radius.mschapv2.radius.packets_received
+          delay: '0'
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.radius.packets_received
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: radius
+        - uuid: 34bcea6812504cf087bc6e1f795f3938
+          name: 'MSCHAPv2: RADIUS identifier mismatches'
+          type: DEPENDENT
+          key: radius.mschapv2.radius.identifier_mismatches
+          delay: '0'
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.radius.identifier_mismatches
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: radius
+          triggers:
+            - uuid: fc10ebfc083445a1bce50d9a083b0064
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.radius.identifier_mismatches)>0'
+              name: 'MSCHAPv2: Replies did not match the outstanding request'
+              opdata: 'Mismatches: {ITEM.LASTVALUE1}'
+              priority: INFO
+              description: 'Something answered, but not to the request in flight: late duplicates or a misbehaving proxy. Otherwise indistinguishable from a timeout.'
+              tags:
+                - tag: scope
+                  value: performance
+        # ------------------------------------------------------------------
+        # tls.layers.eap: the PEAP/TTLS tunnel handshake
+        # ------------------------------------------------------------------
+        - uuid: d7bae04b25af47099e58186084ca0614
+          name: 'MSCHAPv2: TLS layer status'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.status
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'observed: handshake data is present. unavailable: the exchange never got that far (unknown, not broken).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.status
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: ba7c8f1f2ac543379a73ab67888a5b9e
+          name: 'MSCHAPv2: TLS version'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.version
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.version
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+          triggers:
+            - uuid: 1dc05d7f4b984968a645fd9438b80558
+              expression: 'find(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.tls.version,,"regexp","^1[.][01]$")=1'
+              name: 'MSCHAPv2: Deprecated TLS version negotiated'
+              opdata: 'TLS {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'TLS 1.0 and 1.1 are deprecated (RFC 8996). Only reachable if the probe was started with --tls-version 1.0/1.1.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 914f995d19cd4b4bbe1b625e7aa7c3bb
+          name: 'MSCHAPv2: TLS cipher suite'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.cipher_suite
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.cipher_suite
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: 3706ec495dca4f2e843dc080d5f3cf8a
+          name: 'MSCHAPv2: TLS handshake duration'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.handshake_duration
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'TLS setup only, including the RADIUS round trips carrying the handshake fragments. Send jitter excluded.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.handshake_duration_excl_jitter_ms
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
+              error_handler: DISCARD_VALUE
+            - type: MULTIPLIER
+              parameters:
+                - '0.001'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: 83383517d9ab4220a2ef856cd8adfbb1
+          name: 'MSCHAPv2: TLS session resumed'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.session_resumed
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Expected No: the probe keeps no session cache.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.session_resumed
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: 7e6c1a1bb9d74fca9584b574978f0557
+          name: 'MSCHAPv2: TLS handshake error'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.handshake_error
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: '"null" when the handshake succeeded or was never attempted.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.handshake_error
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: 8eed67fcc4e6478a98384c539456f439
+          name: 'MSCHAPv2: TLS alert received'
+          type: DEPENDENT
+          key: radius.mschapv2.tls.alert
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'TLS alert sent by the server, e.g. "bad certificate", "unknown ca", "certificate revoked". "null" if none.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.alert
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: tls
+        # ------------------------------------------------------------------
+        # tls.layers.eap.server_cert: the tunnel server certificate
+        # ------------------------------------------------------------------
+        - uuid: 03e22e3e656e48e6af8c127389168a09
+          name: 'MSCHAPv2: Server cert status'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.status
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'observed or unavailable. Server certificate facts are only fresh when this is observed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.status
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 46f0f6c9d4fa41f2b8049518f7ec921a
+          name: 'MSCHAPv2: Server cert valid'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.valid
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Chains to --tunnel-ca-cert, inside its validity window, and matches --server-name when given.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.valid
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 019d30533d854e2f8a2f8f861d238a19
+          name: 'MSCHAPv2: Server cert chain valid'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.chain_valid
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'A trusted chain could be built against --tunnel-ca-cert. Never observed under --insecure.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.chain_valid
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 6dabeb73c7194a669f214b69b848d16c
+          name: 'MSCHAPv2: Server cert name match'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.name_match
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Matches --server-name. Never observed unless the wrapper is given --server-name, which is what a supplicant''s "domain" / "server name" setting checks.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.name_match
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 9250fe8327054dd79bd8e7b5047a9f00
+          name: 'MSCHAPv2: Server cert name checked'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.name_checked
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Whether the probe checked the tunnel certificate name at all, i.e. was given --server-name. Only updated when the certificate was observed.'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var c = JSON.parse(value).tls.layers.eap.server_cert;
+                  if (c.status !== 'observed') {
+                      throw 'server certificate not observed';
+                  }
+                  return c.name_match === null ? 0 : 1;
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 5664136bfcd1476cbd3ba4a913db7fac
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.name_checked)=0'
+              name: 'MSCHAPv2: Probe is not checking the server certificate name'
+              priority: WARNING
+              description: 'The wrapper was run without --server-name, so the "name does not match" trigger can never fire. With MSCHAPv2 the name check is what stops a rogue server with any certificate from the same public CA harvesting credentials, so monitor it the way supplicants should be configured. Pass --server-name to the wrapper.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 039ab0c3fb454ca2ac215e43efbc88f4
+          name: 'MSCHAPv2: Server cert valid now'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.valid_now
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'The clock is inside not_before..expires_at. Separates "expired" from other chain failures.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.valid_now
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 1ccd502c056243df975bdabaaaa2ee75
+              expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.valid_now)=0'
+              name: 'MSCHAPv2: Server certificate is expired or not yet valid'
+              priority: DISASTER
+              description: 'Every supplicant validating the server certificate will refuse to connect.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 3566c9af6cd845b398a5aeb5ab6ac5ee
+          name: 'MSCHAPv2: Server cert verify error'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.verify_error
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'Why chain verification failed. "null" when it passed or was not attempted.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.verify_error
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 1b513f55084547f58878d78435bcbfc7
+          name: 'MSCHAPv2: Server cert expires at'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.expires_at
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.expires_at
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: e5611ed101974ed99de8875002a77d09
+              expression: '(last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.expires_at)-now())/86400<{$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.CRIT}'
+              name: 'MSCHAPv2: Server certificate expires in less than {$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.CRIT} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              description: 'Counts down from the last observed expiry using the Zabbix clock, so it keeps counting even while the server is unreachable.'
+              dependencies:
+                - name: 'MSCHAPv2: Server certificate is expired or not yet valid'
+                  expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.valid_now)=0'
+              tags:
+                - tag: scope
+                  value: security
+            - uuid: be0173b36d2b4141b4981782fa597c32
+              expression: '(last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.expires_at)-now())/86400<{$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.WARN}'
+              name: 'MSCHAPv2: Server certificate expires in less than {$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.WARN} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Renew the RADIUS server''s EAP certificate. If the issuer changes, push the new CA to supplicants before the switch.'
+              dependencies:
+                - name: 'MSCHAPv2: Server certificate expires in less than {$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.CRIT} days'
+                  expression: '(last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.expires_at)-now())/86400<{$RADIUS.MSCHAPV2.SERVER.CERT.EXPIRY.CRIT}'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 22352127a05840a08b54711babe4be89
+          name: 'MSCHAPv2: Server cert time remaining'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.expires_in
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'As measured by the probe. Negative once expired.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.expires_in_seconds
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 1f693fcba7794d898de955d9b00ceaab
+          name: 'MSCHAPv2: Server cert not before'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.not_before
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.not_before
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 8fefb6ece5474f388892bbe9f8d50b56
+          name: 'MSCHAPv2: Server chain expires at'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.chain_expires_at
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          description: 'Earliest expiry in the presented chain, excluding the trust anchor.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.chain_expires_at
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 813ae5217c594b7c902aaf2644a9aa9f
+          name: 'MSCHAPv2: Server cert subject'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.subject
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.subject
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 9bffe195a80b44359f54360619afd633
+          name: 'MSCHAPv2: Server cert issuer'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.issuer
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.issuer
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 366ca7487aed4d3ea9fbd6467a747457
+              expression: 'change(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.issuer)<>0'
+              name: 'MSCHAPv2: Server certificate issuer changed'
+              opdata: 'Issuer: {ITEM.LASTVALUE1}'
+              priority: AVERAGE
+              manual_close: 'YES'
+              description: 'A new issuing CA. Managed PEAP profiles pinned to the old CA will refuse the server; unmanaged devices will show a "trust this certificate?" prompt, which trains users to accept a rogue server.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 0ba830366a304cc58fd0ee7029afc1b7
+          name: 'MSCHAPv2: Server cert serial'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.serial
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.serial
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 9561b4b9131d4adb83705d807418fc3e
+          name: 'MSCHAPv2: Server cert SHA-256 fingerprint'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.sha256
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.sha256
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 11b9ed0853964e02803c6ff14409ae67
+              expression: 'change(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.sha256)<>0'
+              name: 'MSCHAPv2: Server certificate changed'
+              opdata: 'SHA-256: {ITEM.LASTVALUE1}'
+              priority: INFO
+              manual_close: 'YES'
+              description: 'The server presented a different certificate. Expected around a renewal; otherwise check for an unplanned reissue, a load-balanced node with a different certificate, or a proxy answering in its place.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 021f4b479ad242d38ecd05245df0d628
+          name: 'MSCHAPv2: Server cert DNS names'
+          type: DEPENDENT
+          key: radius.mschapv2.server_cert.dns_names
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'subjectAltName DNS entries as a JSON array. A useful reference when choosing --server-name.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.dns_names
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - '^\[\]$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.mschapv2.json
+          tags:
+            - tag: component
+              value: server-cert
+      discovery_rules:
+        - uuid: 357a948fd68c47fb82eceada85617a81
+          name: 'MSCHAPv2: Server CA chain discovery'
+          type: DEPENDENT
+          key: radius.mschapv2.chain.discovery
+          delay: '0'
+          lifetime: 7d
+          description: 'One entry per CA certificate (intermediate, or a root the server sends) in the chain the tunnel server presents. The leaf is covered by the Server cert items. Runs with no data are discarded, so a timeout does not make the chain look gone.'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var chain = JSON.parse(value).tls.layers.eap.server_cert.chain;
+                  if (!chain || chain.length === 0) {
+                      throw 'no server certificate chain observed';
+                  }
+                  return JSON.stringify(chain.filter(function (c) {
+                      return c.is_ca;
+                  }).map(function (c) {
+                      return {
+                          '{#INDEX}': String(c.index),
+                          '{#SUBJECT}': c.subject,
+                          '{#ISSUER}': c.issuer
+                      };
+                  }));
+              error_handler: DISCARD_VALUE
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: radius.mschapv2.json
+          item_prototypes:
+            - uuid: 48b43734a28f47ffad54d8d40cd3f921
+              name: 'MSCHAPv2: Chain [{#INDEX}] {#SUBJECT}: expires at'
+              type: DEPENDENT
+              key: 'radius.mschapv2.chain.expires_at[{#INDEX}]'
+              delay: '0'
+              value_type: UNSIGNED
+              units: unixtime
+              description: 'Issued by {#ISSUER}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.tls.layers.eap.server_cert.chain[?(@.index == {#INDEX})].expires_at.first()'
+                  error_handler: DISCARD_VALUE
+                - type: MATCHES_REGEX
+                  parameters:
+                    - '^[0-9]+$'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: radius.mschapv2.json
+              tags:
+                - tag: component
+                  value: server-chain
+              trigger_prototypes:
+                - uuid: cc665f7079f944a38bb060a7088eb71f
+                  expression: '(last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.chain.expires_at[{#INDEX}])-now())<0'
+                  name: 'MSCHAPv2: Chain certificate {#SUBJECT} has expired'
+                  priority: HIGH
+                  description: 'A CA certificate the server sends has expired. Supplicants that build the path through it will fail.'
+                  tags:
+                    - tag: scope
+                      value: security
+                - uuid: 702066cb88e247b89118d8a13f25a025
+                  expression: '(last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.chain.expires_at[{#INDEX}])-now())/86400<{$RADIUS.MSCHAPV2.CHAIN.EXPIRY.WARN}'
+                  name: 'MSCHAPv2: Chain certificate {#SUBJECT} expires in less than {$RADIUS.MSCHAPV2.CHAIN.EXPIRY.WARN} days'
+                  opdata: 'Expires: {ITEM.LASTVALUE1}'
+                  priority: WARNING
+                  description: 'Have the server operator install the replacement intermediate. Check whether supplicant profiles pin it.'
+                  dependencies:
+                    - name: 'MSCHAPv2: Chain certificate {#SUBJECT} has expired'
+                      expression: '(last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.chain.expires_at[{#INDEX}])-now())<0'
+                  tags:
+                    - tag: scope
+                      value: security
+            - uuid: 1d15ae544af340b5a02776ed6fba8bab
+              name: 'MSCHAPv2: Chain [{#INDEX}] {#SUBJECT}: SHA-256 fingerprint'
+              type: DEPENDENT
+              key: 'radius.mschapv2.chain.sha256[{#INDEX}]'
+              delay: '0'
+              history: 30d
+              value_type: CHAR
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.tls.layers.eap.server_cert.chain[?(@.index == {#INDEX})].sha256.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: radius.mschapv2.json
+              tags:
+                - tag: component
+                  value: server-chain
+  triggers:
+    - uuid: a185fb71a53140b89ca55dfabf3f0da6
+      expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.response_code)="Access-Accept" and last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.auth.success)=0'
+      name: 'MSCHAPv2: Access-Accept received but authentication failed a post-acceptance check'
+      priority: AVERAGE
+      description: 'The server accepted, but an --attrs-to-recv check or the MS-MPPE session-key verification then failed (result protocol_error, stage radius_response). A real supplicant could be authorised but fail to derive WPA keys.'
+      tags:
+        - tag: scope
+          value: availability
+    - uuid: f40df20136be4adfa1cb4e1bdf97acce
+      expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.status)="observed" and last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.chain_valid)=0'
+      name: 'MSCHAPv2: Server certificate chain does not validate'
+      priority: HIGH
+      description: 'The tunnel server certificate does not chain to the CA the probe was given (--tunnel-ca-cert). Supplicants configured with that CA will refuse to connect. See "Server cert verify error". Gated on status so that a timeout cannot fire it.'
+      dependencies:
+        - name: 'MSCHAPv2: Server certificate is expired or not yet valid'
+          expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.valid_now)=0'
+      tags:
+        - tag: scope
+          value: security
+    - uuid: c53b1a993caa4c74b2fd839a8a2526c9
+      expression: 'last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.status)="observed" and last(/RADIUS MSCHAPv2 by radius-client/radius.mschapv2.server_cert.name_match)=0'
+      name: 'MSCHAPv2: Server certificate name does not match'
+      priority: HIGH
+      description: 'The tunnel server certificate does not match the expected name (wrapper --server-name). Supplicants with a server-name / domain constraint will refuse to connect; supplicants without one would hand their MSCHAPv2 exchange to whoever this is. Never fires if --server-name is not set (see "Probe is not checking the server certificate name").'
+      tags:
+        - tag: scope
+          value: security
+  graphs:
+    - uuid: 0e10fe8ebc87491ab992238e16a4ef98
+      name: 'MSCHAPv2: Timing'
+      graph_items:
+        - color: 1A7C11
+          item:
+            host: 'RADIUS MSCHAPv2 by radius-client'
+            key: radius.mschapv2.auth.duration
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: 'RADIUS MSCHAPv2 by radius-client'
+            key: radius.mschapv2.tls.handshake_duration

@@ -1,0 +1,1490 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: a571c0d144b14fd4a87a9d9b2aa9fcd6
+      name: Templates/Applications
+  templates:
+    - uuid: 4a1a99fc811549658a532cf78e341732
+      template: 'RADIUS EAP-TLS by radius-client'
+      name: 'RADIUS EAP-TLS by radius-client'
+      description: |
+        End-to-end EAP-TLS monitoring with go-radclient (radius-client --json).
+
+        Data is pushed by contrib/zabbix/radius-eaptls-zabbix.sh through zabbix_sender:
+        the whole JSON document goes to the trapper item radius.eaptls.json, and every
+        other item is a dependent item extracting one field with JSONPath. Link one host
+        per probed RADIUS server (or per probe certificate) and run the wrapper from
+        cron or a systemd timer every 5 minutes.
+
+        Null handling: a fact the probe did not observe is JSON null (for example the
+        server certificate after a timeout). Items holding such facts discard the
+        value, so the last real observation is kept and a timeout is never recorded
+        as an invalid certificate. Gate triggers on the *status* items, which are
+        always strings.
+
+        Field reference: docs/json-output.md. Requires schema_version 1.
+      vendor:
+        name: go-radclient
+        version: 7.0-1
+      groups:
+        - name: Templates/Applications
+      tags:
+        - tag: class
+          value: network
+        - tag: target
+          value: radius
+      macros:
+        - macro: '{$RADIUS.EAPTLS.NODATA}'
+          value: 1h
+          description: 'Raise a warning when the wrapper has pushed nothing for this long. Accepts Zabbix time units (30m, 1h, 2h). Override per host to adjust.'
+        - macro: '{$RADIUS.EAPTLS.AUTH.DURATION.MAX}'
+          value: '5'
+          description: 'Seconds. A full EAP-TLS authentication slower than this raises a warning.'
+        - macro: '{$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.WARN}'
+          value: '30'
+          description: 'Days before the EAP server certificate expires to raise a warning.'
+        - macro: '{$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.CRIT}'
+          value: '7'
+          description: 'Days before the EAP server certificate expires to raise a high-severity problem.'
+        - macro: '{$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.WARN}'
+          value: '14'
+          description: 'Days before the probe''s own client certificate expires to raise a warning. Lower than the server threshold because SCEP-issued probe certificates are often short-lived.'
+        - macro: '{$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.CRIT}'
+          value: '3'
+          description: 'Days before the probe''s own client certificate expires to raise a high-severity problem.'
+        - macro: '{$RADIUS.EAPTLS.CHAIN.EXPIRY.WARN}'
+          value: '60'
+          description: 'Days before an intermediate/CA certificate presented by the server expires to raise a warning.'
+        - macro: '{$RADIUS.EAPTLS.SCHEMA.VERSION}'
+          value: '1'
+          description: 'radius-client JSON schema_version this template was written for.'
+      valuemaps:
+        - uuid: 43c0ccd9a44f461da4f85cc775fcfa35
+          name: 'radius-client boolean'
+          mappings:
+            - value: '0'
+              newvalue: 'No'
+            - value: '1'
+              newvalue: 'Yes'
+        - uuid: 01dae3a0d46e46d686711fb7b57b9f88
+          name: 'radius-client exit code'
+          mappings:
+            - value: '0'
+              newvalue: 'Probe ran'
+            - value: '2'
+              newvalue: 'Probe could not run'
+            - value: '124'
+              newvalue: 'Killed by wrapper timeout'
+      items:
+        # ------------------------------------------------------------------
+        # Trapper items, pushed by radius-eaptls-zabbix.sh
+        # ------------------------------------------------------------------
+        - uuid: cf161c3ad0c046b79dbdcd265d4fbe67
+          name: 'EAP-TLS: Probe document'
+          type: TRAP
+          key: radius.eaptls.json
+          history: 7d
+          value_type: TEXT
+          trends: '0'
+          description: 'The complete radius-client --json document. Master item for everything below.'
+          tags:
+            - tag: component
+              value: raw
+          triggers:
+            - uuid: 4052e357edf446c696f1ff502f3ede63
+              expression: 'nodata(/RADIUS EAP-TLS by radius-client/radius.eaptls.json,{$RADIUS.EAPTLS.NODATA})=1'
+              name: 'EAP-TLS: No probe data for {$RADIUS.EAPTLS.NODATA}'
+              priority: WARNING
+              description: 'The wrapper has not delivered a document. Check its cron job or timer, the wrapper.error item, and that zabbix_sender can reach the server. The time window is the NODATA macro; override it on the host to change it.'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: c676e194c7894235ad177a8747ec045e
+          name: 'EAP-TLS: Probe exit code'
+          type: TRAP
+          key: radius.eaptls.probe.exit_code
+          value_type: UNSIGNED
+          description: '0 when the probe ran, whatever the server said. 2 when it could not run (bad flag, unreadable certificate or CA). 124 when the wrapper killed it for exceeding --timeout.'
+          valuemap:
+            name: 'radius-client exit code'
+          tags:
+            - tag: component
+              value: probe
+          triggers:
+            - uuid: 8fe38fb888ac4136bff7012f99d48c65
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.probe.exit_code)<>0'
+              name: 'EAP-TLS: Probe could not run'
+              opdata: 'Exit code: {ITEM.LASTVALUE1}'
+              priority: AVERAGE
+              description: 'The probe itself is broken and needs an operator, not a network engineer. See the "Error detail" and "Wrapper error" items.'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 8692df92fa4941168308dcd47fb04a71
+          name: 'EAP-TLS: Wrapper error'
+          type: TRAP
+          key: radius.eaptls.wrapper.error
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'Why the wrapper could not deliver a document (timeout, no JSON on stdout). Empty when a document was sent.'
+          tags:
+            - tag: component
+              value: probe
+        # ------------------------------------------------------------------
+        # probe
+        # ------------------------------------------------------------------
+        - uuid: 2af15dcc8e94414988ec8fc7d3f9ecc1
+          name: 'EAP-TLS: Schema version'
+          type: DEPENDENT
+          key: radius.eaptls.schema_version
+          delay: '0'
+          history: 7d
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.schema_version
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+          triggers:
+            - uuid: ebe8769b35ca422b8bdf1b489a5e16d5
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.schema_version)<>{$RADIUS.EAPTLS.SCHEMA.VERSION}'
+              name: 'EAP-TLS: radius-client JSON schema changed'
+              opdata: 'Schema: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'radius-client emits a schema_version this template was not written for. Field paths may no longer resolve; update the template.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 007bcd8709834cd28198023ec416985e
+          name: 'EAP-TLS: Probe ran'
+          type: DEPENDENT
+          key: radius.eaptls.probe.ran
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.ran
+            - type: BOOL_TO_DECIMAL
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: df2f0547d3bb4c67b9f2e11fb1b3caa4
+          name: 'EAP-TLS: Probe version'
+          type: DEPENDENT
+          key: radius.eaptls.probe.version
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.version
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1d
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: e6ac6b0a789546a1a97322b999074d0f
+          name: 'EAP-TLS: Probe protocol'
+          type: DEPENDENT
+          key: radius.eaptls.probe.protocol
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.protocol
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+          triggers:
+            - uuid: 4eca589c37714dd7b77e88f829a9a96b
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.probe.protocol)<>"eap-tls"'
+              name: 'EAP-TLS: Probe is not running EAP-TLS'
+              opdata: 'Protocol: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'This template is EAP-TLS specific; the document came from a different protocol, so the certificate items below describe the wrong handshake.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 739949362b564c489904aed203f5e386
+          name: 'EAP-TLS: Probe target'
+          type: DEPENDENT
+          key: radius.eaptls.probe.target
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.target
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: a7e50097103444c792ebf24dc6781c6a
+          name: 'EAP-TLS: Probe transport'
+          type: DEPENDENT
+          key: radius.eaptls.probe.transport
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'udp or radsec.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.transport
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+        - uuid: 06cec85a96fa4d1fbe1d3e45b684d518
+          name: 'EAP-TLS: Probe runtime'
+          type: DEPENDENT
+          key: radius.eaptls.probe.duration
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'Whole-process runtime including certificate loading.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.probe.duration_ms
+            - type: MULTIPLIER
+              parameters:
+                - '0.001'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: probe
+        # ------------------------------------------------------------------
+        # auth
+        # ------------------------------------------------------------------
+        - uuid: eea0aca0739748768de2410646535c33
+          name: 'EAP-TLS: Authentication succeeded'
+          type: DEPENDENT
+          key: radius.eaptls.auth.success
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'The complete authentication succeeded. Can be No even with an Access-Accept, if a post-acceptance check failed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.success
+            - type: BOOL_TO_DECIMAL
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: 83f2af8828294cfdb6127c5aa5f14c1d
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.success)=0'
+              name: 'EAP-TLS: Authentication is failing'
+              priority: AVERAGE
+              description: 'Catch-all for a failed EAP-TLS authentication. Suppressed while a more specific trigger explains the failure; see the "Result", "Failure stage" and "Error detail" items.'
+              dependencies:
+                - name: 'EAP-TLS: Probe could not run'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.probe.exit_code)<>0'
+                - name: 'EAP-TLS: RADIUS server is not answering'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="timeout" or last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="connection_error"'
+                - name: 'EAP-TLS: Server sent Access-Reject'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="reject"'
+                - name: 'EAP-TLS: TLS handshake failed'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="tls_error"'
+                - name: 'EAP-TLS: Access-Accept received but authentication failed a post-acceptance check'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.response_code)="Access-Accept" and last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.success)=0'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 123813b15cbb4e9ab4b0432ad1dce102
+          name: 'EAP-TLS: Result'
+          type: DEPENDENT
+          key: radius.eaptls.auth.result
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'accept, reject, timeout, tls_error, protocol_error, connection_error, config_error or internal_error.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.result
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: 6f8f59fc379b4c48b9e107775495a39f
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="timeout" or last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="connection_error"'
+              name: 'EAP-TLS: RADIUS server is not answering'
+              opdata: 'Result: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              description: 'timeout: nothing answered. connection_error: nothing is listening or the transport could not be set up. Certificate items keep their last observed values, since nothing was learned about them.'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: 30fc8c187fe841ad872643b1a111f2e1
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="reject"'
+              name: 'EAP-TLS: Server sent Access-Reject'
+              priority: HIGH
+              description: 'The server completed the exchange and rejected the probe. For EAP-TLS this is usually server policy: the probe identity or certificate is not authorised, the issuing CA is not trusted for client auth, or the certificate was revoked. Only reported when an Access-Reject packet actually arrived.'
+              dependencies:
+                - name: 'EAP-TLS: Server rejected the probe''s client certificate'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.tls.peer_cert_rejected)=1'
+              tags:
+                - tag: scope
+                  value: availability
+            - uuid: 1b4356a27d5c429fa99d962393786302
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.result)="tls_error"'
+              name: 'EAP-TLS: TLS handshake failed'
+              priority: HIGH
+              description: 'The EAP-TLS handshake did not complete. See "TLS handshake error", "TLS alert received" and "Server cert verify error".'
+              dependencies:
+                - name: 'EAP-TLS: Server rejected the probe''s client certificate'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.tls.peer_cert_rejected)=1'
+              tags:
+                - tag: scope
+                  value: availability
+        - uuid: 8f1478c566774f708c246b4e631ca490
+          name: 'EAP-TLS: Failure stage'
+          type: DEPENDENT
+          key: radius.eaptls.auth.failure_stage
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'config, connection, tls, eap_negotiation, inner_auth or radius_response. "null" on success.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.failure_stage
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+        - uuid: 93538c7aae294324af10f2fd55a6824f
+          name: 'EAP-TLS: Error detail'
+          type: DEPENDENT
+          key: radius.eaptls.auth.error_message
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'One line, secrets removed. "null" on success.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.error_message
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+        - uuid: c694c9459839449aa7ead86785cea257
+          name: 'EAP-TLS: RADIUS response code'
+          type: DEPENDENT
+          key: radius.eaptls.auth.response_code
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'The RADIUS code actually received, e.g. Access-Accept. "null" if nothing arrived.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.response_code
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+        - uuid: 4291d1794937497e832737e85f04902c
+          name: 'EAP-TLS: Authentication duration'
+          type: DEPENDENT
+          key: radius.eaptls.auth.duration
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'Sum over all attempts of dialling, the TLS handshake and every RADIUS round trip, with deliberate send jitter excluded.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.duration_excl_jitter_ms
+            - type: MULTIPLIER
+              parameters:
+                - '0.001'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: f309d30a9c6946d4aed0ff897a2eaa7d
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.duration)>{$RADIUS.EAPTLS.AUTH.DURATION.MAX}'
+              name: 'EAP-TLS: Authentication is slow (over {$RADIUS.EAPTLS.AUTH.DURATION.MAX}s)'
+              opdata: 'Duration: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Slow EAP-TLS is usually the server''s certificate or CRL/OCSP lookups, or a lossy path forcing UDP retransmissions of handshake fragments.'
+              tags:
+                - tag: scope
+                  value: performance
+        - uuid: 7b124956933141c2bced07996ec9715b
+          name: 'EAP-TLS: Attempts needed'
+          type: DEPENDENT
+          key: radius.eaptls.auth.attempts
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Greater than 1 means a retry (--retries) was needed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.auth.attempts
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: auth
+          triggers:
+            - uuid: cd02d83e827d4b4ab6b3c4c40a5e3205
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.attempts)>1'
+              name: 'EAP-TLS: Authentication needed a retry'
+              opdata: 'Attempts: {ITEM.LASTVALUE1}'
+              priority: INFO
+              description: 'An early warning of packet loss, before it becomes an outage.'
+              tags:
+                - tag: scope
+                  value: performance
+        # ------------------------------------------------------------------
+        # radius
+        # ------------------------------------------------------------------
+        - uuid: 740af694e82c46cbb64f1899e95010c6
+          name: 'EAP-TLS: RADIUS packets sent'
+          type: DEPENDENT
+          key: radius.eaptls.radius.packets_sent
+          delay: '0'
+          value_type: UNSIGNED
+          description: 'Includes EAP-TLS fragments and retransmissions. A jump with an unchanged certificate chain points at retransmissions.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.radius.packets_sent
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: radius
+        - uuid: 72ce07fd7ea1419ebfbc4c5860be8df0
+          name: 'EAP-TLS: RADIUS packets received'
+          type: DEPENDENT
+          key: radius.eaptls.radius.packets_received
+          delay: '0'
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.radius.packets_received
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: radius
+        - uuid: 3a64ffe5f9c94ec5a4108b024f6719f4
+          name: 'EAP-TLS: RADIUS identifier mismatches'
+          type: DEPENDENT
+          key: radius.eaptls.radius.identifier_mismatches
+          delay: '0'
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.radius.identifier_mismatches
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: radius
+          triggers:
+            - uuid: 9bd834f686d74019ab4a012e7942ff77
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.radius.identifier_mismatches)>0'
+              name: 'EAP-TLS: Replies did not match the outstanding request'
+              opdata: 'Mismatches: {ITEM.LASTVALUE1}'
+              priority: INFO
+              description: 'Something answered, but not to the request in flight: late duplicates or a misbehaving proxy. Otherwise indistinguishable from a timeout.'
+              tags:
+                - tag: scope
+                  value: performance
+        # ------------------------------------------------------------------
+        # tls.layers.eap: the EAP-TLS handshake
+        # ------------------------------------------------------------------
+        - uuid: a4b97f2786204431a85daa7bdd7707d5
+          name: 'EAP-TLS: TLS layer status'
+          type: DEPENDENT
+          key: radius.eaptls.tls.status
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'observed: handshake data is present. unavailable: the exchange never got that far (unknown, not broken).'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.status
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: c024c6258c0644049211abdb83ce661e
+          name: 'EAP-TLS: TLS version'
+          type: DEPENDENT
+          key: radius.eaptls.tls.version
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.version
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+          triggers:
+            - uuid: 57e69e79c4dc4c91baa84aabab96598e
+              expression: 'find(/RADIUS EAP-TLS by radius-client/radius.eaptls.tls.version,,"regexp","^1[.][01]$")=1'
+              name: 'EAP-TLS: Deprecated TLS version negotiated'
+              opdata: 'TLS {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'TLS 1.0 and 1.1 are deprecated (RFC 8996). Only reachable if the probe was started with --tls-version 1.0/1.1.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 9c64e018490d435da454a9356b32911a
+          name: 'EAP-TLS: TLS cipher suite'
+          type: DEPENDENT
+          key: radius.eaptls.tls.cipher_suite
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.cipher_suite
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: cb9eea1702ab4390b82c92c6d9508cd8
+          name: 'EAP-TLS: TLS handshake duration'
+          type: DEPENDENT
+          key: radius.eaptls.tls.handshake_duration
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'TLS setup only, including the RADIUS round trips carrying the handshake fragments. Send jitter excluded.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.handshake_duration_excl_jitter_ms
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
+              error_handler: DISCARD_VALUE
+            - type: MULTIPLIER
+              parameters:
+                - '0.001'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: 94997613cd1541d98c2eb1e98db80bc6
+          name: 'EAP-TLS: TLS session resumed'
+          type: DEPENDENT
+          key: radius.eaptls.tls.session_resumed
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Expected No: the probe keeps no session cache.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.session_resumed
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: ed091c817f5f46b1a27c52ac66bf7831
+          name: 'EAP-TLS: TLS handshake error'
+          type: DEPENDENT
+          key: radius.eaptls.tls.handshake_error
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: '"null" when the handshake succeeded or was never attempted.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.handshake_error
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: d811b15572be42dea392e1a4f8c40c72
+          name: 'EAP-TLS: TLS alert received'
+          type: DEPENDENT
+          key: radius.eaptls.tls.alert
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'TLS alert sent by the server, e.g. "bad certificate", "unknown ca", "certificate revoked". "null" if none.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.alert
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+        - uuid: 94279edbade14670b9cc37df045de425
+          name: 'EAP-TLS: Server rejected client certificate'
+          type: DEPENDENT
+          key: radius.eaptls.tls.peer_cert_rejected
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Yes only when the server sent a TLS alert naming a certificate problem. null in the document (no such alert) is stored as No, so a past rejection cannot stick.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.peer_cert_rejected
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'false'
+            - type: BOOL_TO_DECIMAL
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '0'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: tls
+          triggers:
+            - uuid: bb551473c50d4bd3adb468dbffa0eb09
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.tls.peer_cert_rejected)=1'
+              name: 'EAP-TLS: Server rejected the probe''s client certificate'
+              priority: HIGH
+              description: 'The server aborted the handshake with a certificate alert (see "TLS alert received"). Typical causes: the server does not trust the probe''s issuing CA, the certificate is revoked or expired, or it lacks the clientAuth EKU. If real clients share the issuing CA, they are probably failing too.'
+              tags:
+                - tag: scope
+                  value: availability
+        # ------------------------------------------------------------------
+        # tls.layers.eap.server_cert: the EAP server certificate
+        # ------------------------------------------------------------------
+        - uuid: 0828de53f6154524941030879872753b
+          name: 'EAP-TLS: Server cert status'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.status
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          description: 'observed or unavailable. Server certificate facts are only fresh when this is observed.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.status
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 533088d702b94abd98f1e70ad565f954
+          name: 'EAP-TLS: Server cert valid'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.valid
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Chains to --ca-cert, inside its validity window, and matches --server-name when given.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.valid
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: b4d369ebd1f945b7a79844d3f59d4c84
+          name: 'EAP-TLS: Server cert chain valid'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.chain_valid
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'A trusted chain could be built against --ca-cert. Never observed under --insecure.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.chain_valid
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: fbd87a4f4e554c26b3a2b0c55c512b61
+          name: 'EAP-TLS: Server cert name match'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.name_match
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'Matches --server-name. Never observed unless the wrapper is given --server-name, which is what a supplicant''s "domain" / "server name" setting checks.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.name_match
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 692678fc320e4040979bf33dcf7ebb7e
+          name: 'EAP-TLS: Server cert valid now'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.valid_now
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'The clock is inside not_before..expires_at. Separates "expired" from other chain failures.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.valid_now
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 122c6f6b8a384848b0c81eca81dcdefb
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.valid_now)=0'
+              name: 'EAP-TLS: Server certificate is expired or not yet valid'
+              priority: DISASTER
+              description: 'Every supplicant validating the server certificate will refuse to connect.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: feba40d4613b4c6eaec290e0ee4fde96
+          name: 'EAP-TLS: Server cert verify error'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.verify_error
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'Why chain verification failed. "null" when it passed or was not attempted.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.verify_error
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'null'
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 784e3c9c0e5e4252a8e4b981a5027323
+          name: 'EAP-TLS: Server cert expires at'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.expires_at
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.expires_at
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: af4897f3b7f240acbf8c9e25241ba425
+              expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.expires_at)-now())/86400<{$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.CRIT}'
+              name: 'EAP-TLS: Server certificate expires in less than {$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.CRIT} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              description: 'Counts down from the last observed expiry using the Zabbix clock, so it keeps counting even while the server is unreachable.'
+              dependencies:
+                - name: 'EAP-TLS: Server certificate is expired or not yet valid'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.valid_now)=0'
+              tags:
+                - tag: scope
+                  value: security
+            - uuid: b294e04051f54cfa824e396601e5ef54
+              expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.expires_at)-now())/86400<{$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.WARN}'
+              name: 'EAP-TLS: Server certificate expires in less than {$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.WARN} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'Renew the RADIUS server''s EAP certificate. If the issuer changes, push the new CA to supplicants before the switch.'
+              dependencies:
+                - name: 'EAP-TLS: Server certificate expires in less than {$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.CRIT} days'
+                  expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.expires_at)-now())/86400<{$RADIUS.EAPTLS.SERVER.CERT.EXPIRY.CRIT}'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 9fa2290f9fab4b08b824b22fa8458883
+          name: 'EAP-TLS: Server cert time remaining'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.expires_in
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          description: 'As measured by the probe. Negative once expired.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.expires_in_seconds
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 389116ec8e564912aa04c0a9332a0089
+          name: 'EAP-TLS: Server cert not before'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.not_before
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.not_before
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: c329e6a513a049eb890df69ec27b85a4
+          name: 'EAP-TLS: Server chain expires at'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.chain_expires_at
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          description: 'Earliest expiry in the presented chain, excluding the trust anchor.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.chain_expires_at
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 4e3b65e456fa47ddbfd415ee1c34c229
+          name: 'EAP-TLS: Server cert subject'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.subject
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.subject
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: 3d0d3f53365f49589e6945d51220ce63
+          name: 'EAP-TLS: Server cert issuer'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.issuer
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.issuer
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 9f7767bf609f45bb98264e63b042a27a
+              expression: 'change(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.issuer)<>0'
+              name: 'EAP-TLS: Server certificate issuer changed'
+              opdata: 'Issuer: {ITEM.LASTVALUE1}'
+              priority: AVERAGE
+              manual_close: 'YES'
+              description: 'A new issuing CA. Supplicants pinned to the old CA (most managed EAP-TLS profiles) will reject the server until their profile is updated.'
+              tags:
+                - tag: scope
+                  value: security
+        - uuid: 3e01e02a8e0b4f628dbc9a522aa22536
+          name: 'EAP-TLS: Server cert serial'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.serial
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.serial
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        - uuid: fcad01c6655e4f4cae3673131fc926ba
+          name: 'EAP-TLS: Server cert SHA-256 fingerprint'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.sha256
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.sha256
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+          triggers:
+            - uuid: 5a058dc32d6e48f48683f1a1a4deae54
+              expression: 'change(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.sha256)<>0'
+              name: 'EAP-TLS: Server certificate changed'
+              opdata: 'SHA-256: {ITEM.LASTVALUE1}'
+              priority: INFO
+              manual_close: 'YES'
+              description: 'The server presented a different certificate. Expected around a renewal; otherwise check for an unplanned reissue, a load-balanced node with a different certificate, or a proxy answering in its place.'
+              tags:
+                - tag: scope
+                  value: notice
+        - uuid: 912d388971054a7d9530b1dc5952f466
+          name: 'EAP-TLS: Server cert DNS names'
+          type: DEPENDENT
+          key: radius.eaptls.server_cert.dns_names
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          trends: '0'
+          description: 'subjectAltName DNS entries as a JSON array. A useful reference when choosing --server-name.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.tls.layers.eap.server_cert.dns_names
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - '^\[\]$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: server-cert
+        # ------------------------------------------------------------------
+        # client_cert: the probe's own certificate (top-level copy, which is
+        # parsed before dialling and so is reported even when the server is
+        # unreachable)
+        # ------------------------------------------------------------------
+        - uuid: 195f19bfc18141c7b1ee76acfe6bcdf5
+          name: 'EAP-TLS: Client cert status'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.status
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.status
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+        - uuid: 706a98d19a814571bf41b205e6977e74
+          name: 'EAP-TLS: Client cert valid'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.valid
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.valid
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+        - uuid: 08e04897fc9f42a8a2cd5af4c9571d0d
+          name: 'EAP-TLS: Client cert valid now'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.valid_now
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.valid_now
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+          triggers:
+            - uuid: 08cfd62a7021408a972a53ba908dd987
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.client_cert.valid_now)=0'
+              name: 'EAP-TLS: Probe client certificate is expired or not yet valid'
+              priority: HIGH
+              description: 'The probe can no longer authenticate, so every other EAP-TLS result from this host is about the probe, not the server. Re-enrol the probe certificate.'
+              tags:
+                - tag: scope
+                  value: probe
+        - uuid: 22e44d70aa544cf99f9d0d29dbcfdbf6
+          name: 'EAP-TLS: Client cert key match'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.key_match
+          delay: '0'
+          value_type: UNSIGNED
+          valuemap:
+            name: 'radius-client boolean'
+          description: 'The private key in --client-cert matches the certificate.'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.key_match
+              error_handler: DISCARD_VALUE
+            - type: BOOL_TO_DECIMAL
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+          triggers:
+            - uuid: 5c7e98e6693c49e6b18ec716df2445a4
+              expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.client_cert.key_match)=0'
+              name: 'EAP-TLS: Probe private key does not match its certificate'
+              priority: HIGH
+              description: 'Usually a renewal that replaced the certificate but not the key (or vice versa) in the --client-cert PEM.'
+              tags:
+                - tag: scope
+                  value: probe
+        - uuid: a215680539b44c5fa8a63e165cda24ae
+          name: 'EAP-TLS: Client cert expires at'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.expires_at
+          delay: '0'
+          value_type: UNSIGNED
+          units: unixtime
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.expires_at
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^[0-9]+$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+          triggers:
+            - uuid: bb9b16eee9cd4f6ab3f88b773d716081
+              expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.client_cert.expires_at)-now())/86400<{$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.CRIT}'
+              name: 'EAP-TLS: Probe client certificate expires in less than {$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.CRIT} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: HIGH
+              dependencies:
+                - name: 'EAP-TLS: Probe client certificate is expired or not yet valid'
+                  expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.client_cert.valid_now)=0'
+              tags:
+                - tag: scope
+                  value: probe
+            - uuid: 330fc2c374804b4d9592f766ba930718
+              expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.client_cert.expires_at)-now())/86400<{$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.WARN}'
+              name: 'EAP-TLS: Probe client certificate expires in less than {$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.WARN} days'
+              opdata: 'Expires: {ITEM.LASTVALUE1}'
+              priority: WARNING
+              description: 'The certificate the probe authenticates with. Easy to forget, and when it lapses the probe reports the server as down.'
+              dependencies:
+                - name: 'EAP-TLS: Probe client certificate expires in less than {$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.CRIT} days'
+                  expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.client_cert.expires_at)-now())/86400<{$RADIUS.EAPTLS.CLIENT.CERT.EXPIRY.CRIT}'
+              tags:
+                - tag: scope
+                  value: probe
+        - uuid: 905d7e93efc24069b0456cd55d02e311
+          name: 'EAP-TLS: Client cert time remaining'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.expires_in
+          delay: '0'
+          value_type: FLOAT
+          units: s
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.expires_in_seconds
+              error_handler: DISCARD_VALUE
+            - type: MATCHES_REGEX
+              parameters:
+                - '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+        - uuid: 991a123522e14153ac72459234400eed
+          name: 'EAP-TLS: Client cert subject'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.subject
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.subject
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+        - uuid: 9265fd9c57ef493893bd34b9b8338b99
+          name: 'EAP-TLS: Client cert issuer'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.issuer
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.issuer
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+        - uuid: c3ab12a128134abe874d3331d0031c62
+          name: 'EAP-TLS: Client cert SHA-256 fingerprint'
+          type: DEPENDENT
+          key: radius.eaptls.client_cert.sha256
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          trends: '0'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.client_cert.sha256
+              error_handler: DISCARD_VALUE
+            - type: NOT_MATCHES_REGEX
+              parameters:
+                - ^null$
+              error_handler: DISCARD_VALUE
+          master_item:
+            key: radius.eaptls.json
+          tags:
+            - tag: component
+              value: client-cert
+      discovery_rules:
+        - uuid: 5d8604f6ad6e44fdaf9a17285ce2b9e3
+          name: 'EAP-TLS: Server CA chain discovery'
+          type: DEPENDENT
+          key: radius.eaptls.chain.discovery
+          delay: '0'
+          lifetime: 7d
+          description: 'One entry per CA certificate (intermediate, or a root the server sends) in the chain the EAP server presents. The leaf is covered by the Server cert items. Runs with no data are discarded, so a timeout does not make the chain look gone.'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var chain = JSON.parse(value).tls.layers.eap.server_cert.chain;
+                  if (!chain || chain.length === 0) {
+                      throw 'no server certificate chain observed';
+                  }
+                  return JSON.stringify(chain.filter(function (c) {
+                      return c.is_ca;
+                  }).map(function (c) {
+                      return {
+                          '{#INDEX}': String(c.index),
+                          '{#SUBJECT}': c.subject,
+                          '{#ISSUER}': c.issuer
+                      };
+                  }));
+              error_handler: DISCARD_VALUE
+            - type: DISCARD_UNCHANGED_HEARTBEAT
+              parameters:
+                - 1h
+          master_item:
+            key: radius.eaptls.json
+          item_prototypes:
+            - uuid: 258bd61130044899a1b353ab92b7a813
+              name: 'EAP-TLS: Chain [{#INDEX}] {#SUBJECT}: expires at'
+              type: DEPENDENT
+              key: 'radius.eaptls.chain.expires_at[{#INDEX}]'
+              delay: '0'
+              value_type: UNSIGNED
+              units: unixtime
+              description: 'Issued by {#ISSUER}.'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.tls.layers.eap.server_cert.chain[?(@.index == {#INDEX})].expires_at.first()'
+                  error_handler: DISCARD_VALUE
+                - type: MATCHES_REGEX
+                  parameters:
+                    - '^[0-9]+$'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: radius.eaptls.json
+              tags:
+                - tag: component
+                  value: server-chain
+              trigger_prototypes:
+                - uuid: afc732a7ebad4eaf89a4f8161d6a01d8
+                  expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.chain.expires_at[{#INDEX}])-now())<0'
+                  name: 'EAP-TLS: Chain certificate {#SUBJECT} has expired'
+                  priority: HIGH
+                  description: 'A CA certificate the server sends has expired. Supplicants that build the path through it will fail.'
+                  tags:
+                    - tag: scope
+                      value: security
+                - uuid: 42450321b0af411397ce06017e7404d3
+                  expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.chain.expires_at[{#INDEX}])-now())/86400<{$RADIUS.EAPTLS.CHAIN.EXPIRY.WARN}'
+                  name: 'EAP-TLS: Chain certificate {#SUBJECT} expires in less than {$RADIUS.EAPTLS.CHAIN.EXPIRY.WARN} days'
+                  opdata: 'Expires: {ITEM.LASTVALUE1}'
+                  priority: WARNING
+                  description: 'Have the server operator install the replacement intermediate. Check whether supplicant profiles pin it.'
+                  dependencies:
+                    - name: 'EAP-TLS: Chain certificate {#SUBJECT} has expired'
+                      expression: '(last(/RADIUS EAP-TLS by radius-client/radius.eaptls.chain.expires_at[{#INDEX}])-now())<0'
+                  tags:
+                    - tag: scope
+                      value: security
+            - uuid: 001b5093309e42e2880e792e40ba8a07
+              name: 'EAP-TLS: Chain [{#INDEX}] {#SUBJECT}: SHA-256 fingerprint'
+              type: DEPENDENT
+              key: 'radius.eaptls.chain.sha256[{#INDEX}]'
+              delay: '0'
+              history: 30d
+              value_type: CHAR
+              trends: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.tls.layers.eap.server_cert.chain[?(@.index == {#INDEX})].sha256.first()'
+                  error_handler: DISCARD_VALUE
+              master_item:
+                key: radius.eaptls.json
+              tags:
+                - tag: component
+                  value: server-chain
+  triggers:
+    - uuid: ce8bfee64cb141919bed46c67816a61d
+      expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.response_code)="Access-Accept" and last(/RADIUS EAP-TLS by radius-client/radius.eaptls.auth.success)=0'
+      name: 'EAP-TLS: Access-Accept received but authentication failed a post-acceptance check'
+      priority: AVERAGE
+      description: 'The server accepted, but an --attrs-to-recv check or the MS-MPPE session-key verification then failed (result protocol_error, stage radius_response). A real supplicant could be authorised but fail to derive WPA keys.'
+      tags:
+        - tag: scope
+          value: availability
+    - uuid: 2d8a6078abd4451daaf9350afbda1ec8
+      expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.status)="observed" and last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.chain_valid)=0'
+      name: 'EAP-TLS: Server certificate chain does not validate'
+      priority: HIGH
+      description: 'The EAP server certificate does not chain to the CA the probe was given (--ca-cert). Supplicants configured with that CA will refuse to connect. See "Server cert verify error". Gated on status so that a timeout cannot fire it.'
+      dependencies:
+        - name: 'EAP-TLS: Server certificate is expired or not yet valid'
+          expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.valid_now)=0'
+      tags:
+        - tag: scope
+          value: security
+    - uuid: 379a57327c2f4dfa85f84e9874f8a7ed
+      expression: 'last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.status)="observed" and last(/RADIUS EAP-TLS by radius-client/radius.eaptls.server_cert.name_match)=0'
+      name: 'EAP-TLS: Server certificate name does not match'
+      priority: HIGH
+      description: 'The EAP server certificate does not match the expected name (wrapper --server-name). Supplicants with a server-name / domain constraint will refuse to connect. Never fires if --server-name is not set.'
+      tags:
+        - tag: scope
+          value: security
+  graphs:
+    - uuid: 90d255a863544905bdd8f9d8443f0b88
+      name: 'EAP-TLS: Timing'
+      graph_items:
+        - color: 1A7C11
+          item:
+            host: 'RADIUS EAP-TLS by radius-client'
+            key: radius.eaptls.auth.duration
+        - sortorder: '1'
+          color: F63100
+          item:
+            host: 'RADIUS EAP-TLS by radius-client'
+            key: radius.eaptls.tls.handshake_duration

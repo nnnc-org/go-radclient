@@ -89,10 +89,16 @@
       );
 
       devShells = forAllSystems (
-        { pkgs, ... }:
+        { pkgs, system }:
         {
           default = pkgs.mkShell {
             packages = [
+              # radius-client itself, built from the checkout, so it is on
+              # PATH as soon as the shell opens. The test suite is skipped
+              # here: a failing test you are in the middle of fixing should
+              # not stop the shell from opening. `nix flake check` and
+              # `nix build` still run it.
+              (self.packages.${system}.radius-client.overrideAttrs { doCheck = false; })
               pkgs.go
               pkgs.gopls
               pkgs.gotools
@@ -106,10 +112,14 @@
               # certificates by hand.
               pkgs.jq
               pkgs.openssl
+              # zabbix_sender, for contrib/zabbix/radius-eaptls-zabbix.sh.
+              # 7.0 to match the version the template is exported for.
+              pkgs.zabbix70.agent
             ];
 
             shellHook = ''
               echo "go-radclient dev shell -- $(go version)"
+              echo "  radius-client on PATH, built from this checkout when the shell opened"
               echo "  make          build ./bin/radius-client"
               echo "  make test     go test -race ./..."
               echo "  make checks   fmt, vet, tidy, lint, test"
