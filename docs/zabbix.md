@@ -7,6 +7,124 @@ matter how many metrics you track.
 
 See [json-output.md](./json-output.md) for the full field reference.
 
+## Ready-made EAP-TLS template (push with zabbix_sender)
+
+[`contrib/zabbix/`](../contrib/zabbix/) has a complete push-based setup for
+EAP-TLS, as an alternative to the external check described below:
+
+- `template_radius_eaptls.yaml`: a Zabbix 7.0 template, *RADIUS EAP-TLS by
+  radius-client*. Import it under *Data collection → Templates → Import* and
+  link it to one host per probed RADIUS server.
+- `radius-eaptls-zabbix.sh`: runs the probe and sends the document with
+  `zabbix_sender`. Needs `jq`, `zabbix_sender` and coreutils `timeout`.
+
+```bash
+# /etc/cron.d/radius-eaptls: every 5 minutes
+*/5 * * * * zabbix /usr/local/bin/radius-eaptls-zabbix.sh \
+    --target radius.example.org --secret-file /etc/zabbix/radius.secret \
+    --client-cert /etc/zabbix/probe.pem --ca-cert /etc/zabbix/server-ca.pem \
+    --server-name radius.example.org \
+    --zabbix-server zabbix.example.org --zabbix-host radius.example.org \
+    -- --udp-timeout 2s --udp-retries 2
+```
+
+Try it with `--dry-run -v` first: that prints the `zabbix_sender` input and
+the probe's stderr instead of sending.
+
+The wrapper sends three trapper values in one call: the whole document
+(`radius.eaptls.json`), the probe's exit code (`radius.eaptls.probe.exit_code`,
+with `124` meaning the wrapper's `--timeout` killed it), and
+`radius.eaptls.wrapper.error`, which explains why no document was sent when
+none was. Every other item is a dependent item using JSONPath on the document,
+so the field paths are defined in one place, the template.
+
+The template's EAP-TLS triggers:
+
+- The server is not answering, sent an Access-Reject, failed the TLS
+  handshake, or rejected the probe's certificate with a TLS alert. There is
+  also a catch-all failure trigger that is suppressed while one of these more
+  specific ones explains the failure.
+- The server certificate is expired, expiring (30/7 days), fails to chain to
+  `--ca-cert`, does not match `--server-name`, has a new issuer, or has changed.
+- A CA certificate the server sends is expiring. These come from a low-level
+  discovery rule over the presented chain.
+- The probe's own certificate is expiring (14/3 days by default, because
+  SCEP-issued probe certificates tend to be short-lived), is expired, or its
+  key does not match.
+- A deprecated TLS version was negotiated, authentication is slow, a retry was
+  needed, or replies were mismatched.
+- No data has arrived for `{$RADIUS.EAPTLS.NODATA}` (default 1h; override the macro per host to change it), the probe could not run,
+  or the probe is not running EAP-TLS or speaks an unexpected `schema_version`.
+
+Expiry triggers compute `expires_at - now()` on the Zabbix side, so they keep
+counting down while the server is unreachable. All thresholds are template
+macros; override them per host.
+
+### MSCHAPv2 (PEAP, EAP-TTLS, bare EAP)
+
+`template_radius_mschapv2.yaml` (*RADIUS MSCHAPv2 by radius-client*) and
+`radius-mschapv2-zabbix.sh` do the same for password-based MSCHAPv2. The
+default protocol is `peap-ms-chapv2`; the wrapper's `--protocol` option also
+accepts `eap-ttls-eap-ms-chapv2` and `eap-ms-chapv2`. Item keys use the
+`radius.mschapv2.*` prefix, so both templates can be linked to the same host.
+
+```bash
+*/5 * * * * zabbix /usr/local/bin/radius-mschapv2-zabbix.sh \
+    --target radius.example.org --secret-file /etc/zabbix/radius.secret \
+    --username probe@example.org --password-file /etc/zabbix/probe.password \
+    --anonymous-username anonymous@example.org \
+    --tunnel-ca-cert /etc/zabbix/server-ca.pem --server-name radius.example.org \
+    --zabbix-server zabbix.example.org --zabbix-host radius.example.org \
+    -- --udp-timeout 2s --udp-retries 2
+```
+
+Here is how it differs from the EAP-TLS template:
+
+- **Certificates.** There are no client-certificate items. The server
+  certificate items describe the PEAP/TTLS tunnel certificate, the one a
+  supplicant has to validate before it sends credentials.
+- **Access-Reject** is read as rejected credentials: a wrong or expired
+  password, a locked account, or a directory outage behind the RADIUS server.
+- **Server name check.** A separate trigger warns when the probe is run
+  without `--server-name`. Without it, the name-mismatch trigger can never
+  fire, and for MSCHAPv2 the name check is what stops a rogue server from
+  harvesting credentials.
+- **Account.** Use a dedicated monitoring account. A failing probe can lock
+  out the account it uses.
+
+The shared secret is read from a file so it stays out of crontabs and process
+listings of the wrapper. `radius-client` itself still takes it as a positional
+argument, so it is visible in `ps` on the probe host while the probe runs. The same goes
+for the MSCHAPv2 password, which `radius-client` accepts only as `--password`.
+
+### Running the wrappers with Nix
+
+The flake packages both wrappers as `radius-eaptls-zabbix` and
+`radius-mschapv2-zabbix`. In each package, `radius-client`, `jq`, coreutils and
+`zabbix_sender` (Zabbix 7.0) come from the Nix store, so nothing needs to be on
+the host's PATH:
+
+```bash
+nix run github:nnnc-org/go-radclient#radius-eaptls-zabbix -- \
+    --target radius.example.org --secret-file /etc/zabbix/radius.secret \
+    --client-cert /etc/zabbix/probe.pem --ca-cert /etc/zabbix/server-ca.pem \
+    --server-name radius.example.org \
+    --zabbix-server zabbix.example.org --zabbix-host radius.example.org \
+    --dry-run -v
+
+nix run .#radius-mschapv2-zabbix -- --help   # from a checkout
+```
+
+The first `--` ends `nix run`'s own options. Put a second `--` after the
+wrapper's options to pass flags through to `radius-client`, as in the cron
+examples above.
+
+For cron or a systemd timer, use a fixed store path instead of `nix run`:
+`nix build .#radius-eaptls-zabbix` and point the job at
+`result/bin/radius-eaptls-zabbix`. On NixOS, add
+`go-radclient.packages.${system}.radius-eaptls-zabbix` to the job's `path` or to
+`environment.systemPackages`.
+
 ## Recommended invocation
 
 ```bash
