@@ -30,12 +30,51 @@
       # probe.version in the JSON output identifies the build instead of
       # reporting "(devel)".
       version = self.shortRev or self.dirtyShortRev or "dirty";
+
+      # The push-to-Zabbix wrappers in contrib/zabbix, packaged with their
+      # runtime dependencies on PATH, so they run the same under nix run,
+      # cron or a systemd timer.
+      zabbixScripts = [
+        "radius-eaptls-zabbix"
+        "radius-mschapv2-zabbix"
+      ];
+
+      mkZabbixScript =
+        pkgs: radius-client: name:
+        pkgs.runCommand name
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            meta = {
+              description = "Run a radius-client probe and push the result to Zabbix";
+              mainProgram = name;
+              license = nixpkgs.lib.licenses.mit;
+              inherit (nixpkgs.lib.platforms) unix;
+            };
+          }
+          ''
+            install -Dm755 ${./contrib/zabbix/${name}.sh} "$out/libexec/${name}.sh"
+            patchShebangs "$out/libexec"
+            makeWrapper "$out/libexec/${name}.sh" "$out/bin/${name}" \
+              --prefix PATH : ${
+                pkgs.lib.makeBinPath [
+                  radius-client
+                  pkgs.jq
+                  pkgs.coreutils
+                  pkgs.gnused
+                  # 7.0 to match the version the templates are exported for.
+                  pkgs.zabbix70.agent
+                ]
+              }
+          '';
     in
     {
       packages = forAllSystems (
         { pkgs, ... }:
         rec {
           default = radius-client;
+
+          radius-eaptls-zabbix = mkZabbixScript pkgs radius-client "radius-eaptls-zabbix";
+          radius-mschapv2-zabbix = mkZabbixScript pkgs radius-client "radius-mschapv2-zabbix";
 
           radius-client = pkgs.buildGoModule {
             pname = "radius-client";
@@ -86,6 +125,11 @@
             meta.description = "Run the RADIUS client";
           };
         }
+        // nixpkgs.lib.genAttrs zabbixScripts (name: {
+          type = "app";
+          program = nixpkgs.lib.getExe self.packages.${system}.${name};
+          meta.description = "Run a radius-client probe and push the result to Zabbix";
+        })
       );
 
       devShells = forAllSystems (
