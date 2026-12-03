@@ -36,14 +36,21 @@ RADIUS target (EAP-TLS):
   --secret-file FILE       File holding the RADIUS shared secret (udp). The
                            RADIUS_SECRET environment variable is used if unset.
   --client-cert FILE       PEM with the probe's certificate and private key (required)
-  --ca-cert FILE           CA that issued the EAP server certificate (required)
+  --ca-cert FILE           CA that issued the EAP server certificate (required
+                           unless --insecure)
   --server-name NAME       Expected EAP server certificate name; enables the
                            name_match check (recommended)
   --identity NAME          EAP identity (passed as --username)
   --tls-version 1.2|1.3    EAP-TLS version (radius-client default: 1.2)
-  --radsec-ca FILE         RadSec server CA (--transport tls only)
+  --radsec-ca FILE         RadSec server CA (--transport tls only; required
+                           unless --insecure)
   --radsec-cert FILE       RadSec client cert+key (--transport tls only;
                            defaults to --client-cert)
+  --insecure               Do not verify server certificates at any layer
+                           (passes --insecure to radius-client). Expiry is
+                           still reported, but chain_valid and valid become
+                           null, so triggers on them never fire. For testing
+                           only: point the probe at the real CA for monitoring.
 
 Zabbix:
   --zabbix-server HOST     Zabbix server or proxy (or use --zabbix-config)
@@ -90,6 +97,7 @@ identity=""
 tls_version=""
 radsec_ca=""
 radsec_cert=""
+insecure=0
 zbx_server=""
 zbx_port=""
 zbx_config=""
@@ -118,6 +126,7 @@ while [[ $# -gt 0 ]]; do
 	--tls-version) need_arg "$@"; tls_version=$2; shift 2 ;;
 	--radsec-ca) need_arg "$@"; radsec_ca=$2; shift 2 ;;
 	--radsec-cert) need_arg "$@"; radsec_cert=$2; shift 2 ;;
+	--insecure) insecure=1; shift ;;
 	--zabbix-server) need_arg "$@"; zbx_server=$2; shift 2 ;;
 	--zabbix-port) need_arg "$@"; zbx_port=$2; shift 2 ;;
 	--zabbix-config) need_arg "$@"; zbx_config=$2; shift 2 ;;
@@ -142,7 +151,7 @@ done
 
 [[ -n $target ]] || die "--target is required"
 [[ -n $client_cert ]] || die "--client-cert is required"
-[[ -n $ca_cert ]] || die "--ca-cert is required"
+[[ -n $ca_cert || $insecure -eq 1 ]] || die "--ca-cert is required (or --insecure)"
 [[ $probe_timeout =~ ^[0-9]+$ && $probe_timeout -gt 0 ]] || die "--timeout must be a positive integer"
 
 if [[ $dry_run -eq 0 ]]; then
@@ -171,15 +180,19 @@ udp)
 	cmd+=(auth udp "$target" "$secret" eap-tls)
 	;;
 tls)
-	[[ -n $radsec_ca ]] || die "--radsec-ca is required with --transport tls"
-	cmd+=(auth tls "$target" "$radsec_ca" "${radsec_cert:-$client_cert}" eap-tls)
+	[[ -n $radsec_ca || $insecure -eq 1 ]] || die "--radsec-ca is required with --transport tls (or --insecure)"
+	# radius-client still takes the SERVER_CA argument under --insecure but
+	# never reads it, so any placeholder will do.
+	cmd+=(auth tls "$target" "${radsec_ca:-/dev/null}" "${radsec_cert:-$client_cert}" eap-tls)
 	;;
 *)
 	die "--transport must be udp or tls"
 	;;
 esac
 
-cmd+=(--client-cert "$client_cert" --ca-cert "$ca_cert")
+cmd+=(--client-cert "$client_cert")
+[[ -n $ca_cert ]] && cmd+=(--ca-cert "$ca_cert")
+[[ $insecure -eq 1 ]] && cmd+=(--insecure)
 [[ -n $server_name ]] && cmd+=(--server-name "$server_name")
 [[ -n $identity ]] && cmd+=(--username "$identity")
 [[ -n $tls_version ]] && cmd+=(--tls-version "$tls_version")

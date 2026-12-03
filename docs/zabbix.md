@@ -97,6 +97,13 @@ listings of the wrapper. `radius-client` itself still takes it as a positional
 argument, so it is visible in `ps` on the probe host while the probe runs. The same goes
 for the MSCHAPv2 password, which `radius-client` accepts only as `--password`.
 
+Both wrappers accept `--insecure`, which they pass on to `radius-client`. It
+makes `--ca-cert`, `--tunnel-ca-cert` and `--radsec-ca` optional, which is
+handy for a first test against a server whose CA you do not have yet. Do not
+leave it on: the chain-validity triggers go silent (see
+[below](#recommended-invocation)), and for MSCHAPv2 an unverified server can
+harvest the probe account's password.
+
 ### Running the wrappers with Nix
 
 The flake packages both wrappers as `radius-eaptls-zabbix` and

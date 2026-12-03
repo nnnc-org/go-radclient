@@ -44,13 +44,20 @@ RADIUS target (MSCHAPv2):
   --anonymous-username ID  Outer identity, e.g. anonymous@example.org. Must
                            carry the realm for roaming (eduroam) to route it.
   --tunnel-ca-cert FILE    CA that issued the server's tunnel certificate
-                           (required for peap/ttls)
+                           (required for peap/ttls unless --insecure)
   --server-name NAME       Expected server certificate name; enables the
                            name_match check (strongly recommended: it is what
                            stops a rogue server harvesting the credentials)
   --tls-version 1.2|1.3    Tunnel TLS version (radius-client default: 1.2)
-  --radsec-ca FILE         RadSec server CA (--transport tls only)
+  --radsec-ca FILE         RadSec server CA (--transport tls only; required
+                           unless --insecure)
   --radsec-cert FILE       RadSec client cert+key (--transport tls only)
+  --insecure               Do not verify server certificates at any layer
+                           (passes --insecure to radius-client). Expiry is
+                           still reported, but chain_valid and valid become
+                           null, so triggers on them never fire. Without
+                           verification a rogue server can harvest the
+                           password: for testing only.
 
 Zabbix:
   --zabbix-server HOST     Zabbix server or proxy (or use --zabbix-config)
@@ -108,6 +115,7 @@ server_name=""
 tls_version=""
 radsec_ca=""
 radsec_cert=""
+insecure=0
 zbx_server=""
 zbx_port=""
 zbx_config=""
@@ -138,6 +146,7 @@ while [[ $# -gt 0 ]]; do
 	--tls-version) need_arg "$@"; tls_version=$2; shift 2 ;;
 	--radsec-ca) need_arg "$@"; radsec_ca=$2; shift 2 ;;
 	--radsec-cert) need_arg "$@"; radsec_cert=$2; shift 2 ;;
+	--insecure) insecure=1; shift ;;
 	--zabbix-server) need_arg "$@"; zbx_server=$2; shift 2 ;;
 	--zabbix-port) need_arg "$@"; zbx_port=$2; shift 2 ;;
 	--zabbix-config) need_arg "$@"; zbx_config=$2; shift 2 ;;
@@ -165,7 +174,7 @@ done
 
 case $protocol in
 peap-ms-chapv2 | eap-ttls-eap-ms-chapv2)
-	[[ -n $tunnel_ca ]] || die "--tunnel-ca-cert is required for $protocol"
+	[[ -n $tunnel_ca || $insecure -eq 1 ]] || die "--tunnel-ca-cert is required for $protocol (or --insecure)"
 	;;
 eap-ms-chapv2)
 	[[ -z $tunnel_ca ]] || die "--tunnel-ca-cert does not apply to eap-ms-chapv2, which has no TLS tunnel"
@@ -203,8 +212,11 @@ udp)
 	cmd+=(auth udp "$target" "$secret" "$protocol")
 	;;
 tls)
-	[[ -n $radsec_ca && -n $radsec_cert ]] || die "--radsec-ca and --radsec-cert are required with --transport tls"
-	cmd+=(auth tls "$target" "$radsec_ca" "$radsec_cert" "$protocol")
+	[[ -n $radsec_cert ]] || die "--radsec-cert is required with --transport tls"
+	[[ -n $radsec_ca || $insecure -eq 1 ]] || die "--radsec-ca is required with --transport tls (or --insecure)"
+	# radius-client still takes the SERVER_CA argument under --insecure but
+	# never reads it, so any placeholder will do.
+	cmd+=(auth tls "$target" "${radsec_ca:-/dev/null}" "$radsec_cert" "$protocol")
 	;;
 *)
 	die "--transport must be udp or tls"
@@ -216,6 +228,7 @@ cmd+=(--username "$username" --password "$password")
 [[ -n $tunnel_ca ]] && cmd+=(--tunnel-ca-cert "$tunnel_ca")
 [[ -n $server_name ]] && cmd+=(--server-name "$server_name")
 [[ -n $tls_version ]] && cmd+=(--tls-version "$tls_version")
+[[ $insecure -eq 1 ]] && cmd+=(--insecure)
 cmd+=("${extra_args[@]}")
 
 # Remove the password and shared secret from anything we print or send.
